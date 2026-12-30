@@ -1,130 +1,149 @@
 
-import os
-from urllib.parse import quote_plus, urlparse
+import ipaddress
+import socket
+from urllib.parse import urlparse
 
 import requests
-from bs4 import BeautifulSoup
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse
+from bs4 import BeautifulSoup
 
-app = FastAPI(title="SkidBrowser", version="0.1.0")
+app = FastAPI(title="SkidBrowser")
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 SkidBrowser/0.1"
+HOME = """
+<!DOCTYPE html>
+<html>
+<head>
+<title>SkidBrowser</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body {
+    background: #101014;
+    color: white;
+    font-family: Arial, sans-serif;
+    text-align: center;
+    padding: 40px 15px;
 }
+input {
+    width: 85%;
+    max-width: 500px;
+    padding: 14px;
+    border-radius: 12px;
+    border: 0;
+    font-size: 16px;
+}
+button {
+    padding: 14px 20px;
+    border: 0;
+    border-radius: 12px;
+    background: #7c5cff;
+    color: white;
+    margin-top: 12px;
+}
+</style>
+</head>
+<body>
+<h1>SkidBrowser</h1>
+<p>Search or enter a website</p>
+<form action="/browse">
+<input name="url" placeholder="https://example.com" required>
+<br>
+<button>Open website</button>
+</form>
+</body>
+</html>
+"""
 
 @app.get("/", response_class=HTMLResponse)
-async def home():
-    return """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>SkidBrowser</title>
-        <style>
-            body {
-                background: #101018;
-                color: white;
-                font-family: Arial;
-                text-align: center;
-                padding: 40px 15px;
-            }
-            input {
-                width: 85%;
-                max-width: 500px;
-                padding: 15px;
-                border-radius: 14px;
-                border: none;
-                background: #252535;
-                color: white;
-            }
-            button {
-                padding: 14px 22px;
-                border: none;
-                border-radius: 12px;
-                background: #7665ff;
-                color: white;
-                margin-top: 12px;
-            }
-        </style>
-    </head>
-    <body>
-        <h1>SkidBrowser</h1>
-        <p>Your browser. Your world.</p>
-        <form action="/search" method="get">
-            <input name="q" placeholder="Search the web..." required>
-            <br>
-            <button>Search</button>
-        </form>
-    </body>
-    </html>
-    """
+def home():
+    return HOME
 
-@app.get("/api/status")
-async def status():
-    return {
-        "name": "SkidBrowser",
-        "status": "online",
-        "version": "0.1.0"
-    }
 
-@app.get("/search")
-async def search(q: str = Query(min_length=1, max_length=300)):
-    url = "https://html.duckduckgo.com/html/?q=" + quote_plus(q)
+def safe_url(url):
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
 
-    try:
-        response = requests.get(
-            url, headers=HEADERS, timeout=15
-        )
-        response.raise_for_status()
-
-        soup = BeautifulSoup(response.text, "html.parser")
-        results = []
-
-        for item in soup.select(".result")[:15]:
-            link = item.select_one(".result__a")
-            snippet = item.select_one(".result__snippet")
-
-            if link:
-                results.append({
-                    "title": link.get_text(" ", strip=True),
-                    "url": link.get("href"),
-                    "snippet": snippet.get_text(" ", strip=True)
-                    if snippet else ""
-                })
-
-        return JSONResponse({
-            "query": q,
-            "results": results
-        })
-
-    except requests.RequestException:
-        raise HTTPException(502, "Search service unavailable")
-
-@app.get("/api/fetch")
-async def fetch_page(url: str):
     parsed = urlparse(url)
 
     if parsed.scheme != "https" or not parsed.hostname:
-        raise HTTPException(400, "Only HTTPS URLs are allowed")
+        raise HTTPException(400, "Only HTTPS websites are supported")
 
-    if parsed.hostname in ("localhost", "127.0.0.1"):
-        raise HTTPException(400, "Invalid destination")
+    try:
+        addresses = socket.getaddrinfo(
+            parsed.hostname, 443, type=socket.SOCK_STREAM
+        )
+        for address in addresses:
+            ip = ipaddress.ip_address(address[4][0])
+            if not ip.is_global:
+                raise HTTPException(400, "This destination is not allowed")
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(400, "Could not resolve website")
+
+    return url
+
+
+@app.get("/api/status")
+def status():
+    return {"status": "online", "browser": "SkidBrowser"}
+
+
+@app.get("/browse", response_class=HTMLResponse)
+def browse(url: str = Query(..., max_length=2048)):
+    url = safe_url(url)
 
     try:
         response = requests.get(
             url,
-            headers=HEADERS,
             timeout=15,
-            allow_redirects=False
+            allow_redirects=False,
+            headers={"User-Agent": "SkidBrowser/1.0"}
         )
-        response.raise_for_status()
-
-        return {
-            "url": url,
-            "content_type": response.headers.get("content-type"),
-            "html": response.text[:1000000]
-        }
-
     except requests.RequestException:
-        raise HTTPException(502, "Unable to fetch website")
+        raise HTTPException(502, "Website could not be reached")
+
+    if response.is_redirect:
+        raise HTTPException(400, "Redirects are not supported yet")
+
+    content_type = response.headers.get("content-type", "")
+
+    if "text/html" not in content_type:
+        raise HTTPException(415, "This prototype only supports HTML pages")
+
+    soup = BeautifulSoup(response.text[:1000000], "html.parser")
+
+    for tag in soup(["script", "iframe", "object", "embed"]):
+        tag.decompose()
+
+    for tag in soup.find_all(True):
+        for attribute in list(tag.attrs):
+            if attribute.lower().startswith("on"):
+                del tag.attrs[attribute]
+
+    return HTMLResponse(str(soup))
+
+
+@app.get("/api/fetch")
+def fetch(url: str = Query(..., max_length=2048)):
+    url = safe_url(url)
+
+    try:
+        response = requests.get(
+            url,
+            timeout=15,
+            allow_redirects=False,
+            headers={"User-Agent": "SkidBrowser/1.0"}
+        )
+    except requests.RequestException:
+        raise HTTPException(502, "Website could not be reached")
+
+    if response.is_redirect:
+        raise HTTPException(400, "Redirects are not supported yet")
+
+    return {
+        "url": url,
+        "status_code": response.status_code,
+        "content_type": response.headers.get("content-type", ""),
+        "html": response.text[:1000000]
+    }
