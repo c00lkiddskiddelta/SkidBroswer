@@ -1,13 +1,12 @@
 
 --[[
     SKIDBROWSER
-    Standalone Roblox browser prototype
-    UI + Render API connection + HTML text display
+    Chromium screenshot browser
+    Standalone Delta version
 ]]
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
-local TweenService = game:GetService("TweenService")
 
 local BASE_URL = "https://skidbroswer.onrender.com"
 
@@ -19,11 +18,9 @@ if old then old:Destroy() end
 
 local function create(class, properties, parent)
     local object = Instance.new(class)
-
     for key, value in pairs(properties or {}) do
         object[key] = value
     end
-
     object.Parent = parent
     return object
 end
@@ -36,39 +33,6 @@ end
 
 local function trim(value)
     return tostring(value or ""):match("^%s*(.-)%s*$")
-end
-
--- HTML TEXT EXTRACTION
-
-local function extractText(html)
-    html = tostring(html or "")
-
-    html = html:gsub("<script.-</script>", " ")
-    html = html:gsub("<style.-</style>", " ")
-    html = html:gsub("<head.-</head>", " ")
-    html = html:gsub("<br%s*/?>", "\n")
-    html = html:gsub("</p>", "\n\n")
-    html = html:gsub("</div>", "\n")
-    html = html:gsub("</h[1-6]>", "\n\n")
-    html = html:gsub("<[^>]->", " ")
-
-    local entities = {
-        ["&nbsp;"] = " ",
-        ["&amp;"] = "&",
-        ["&lt;"] = "<",
-        ["&gt;"] = ">",
-        ["&quot;"] = '"',
-        ["&#39;"] = "'"
-    }
-
-    for entity, replacement in pairs(entities) do
-        html = html:gsub(entity, replacement)
-    end
-
-    html = html:gsub("[ \t]+", " ")
-    html = html:gsub("\n%s*\n%s*\n+", "\n\n")
-
-    return trim(html):sub(1, 15000)
 end
 
 -- URL HANDLING
@@ -92,16 +56,16 @@ local function normalizeURL(input)
     return input
 end
 
--- HTTP REQUEST
+-- PNG SCREENSHOT REQUEST
 
 local function sendRequest(url)
     local requestFunction = request or http_request
 
     if type(requestFunction) ~= "function" then
-        return false, "HTTP requests are unavailable"
+        return false, "HTTP requests unavailable"
     end
 
-    local endpoint = BASE_URL .. "/api/fetch?url="
+    local endpoint = BASE_URL .. "/api/screenshot?url="
         .. HttpService:UrlEncode(url)
 
     local success, response = pcall(function()
@@ -109,7 +73,7 @@ local function sendRequest(url)
             Url = endpoint,
             Method = "GET",
             Headers = {
-                ["Accept"] = "application/json"
+                ["Accept"] = "image/png"
             }
         })
     end)
@@ -124,15 +88,14 @@ local function sendRequest(url)
         return false, "Server returned HTTP " .. tostring(status)
     end
 
-    local decoded, data = pcall(function()
-        return HttpService:JSONDecode(response.Body)
-    end)
+    local png = response.Body
 
-    if not decoded then
-        return false, "Could not read server response"
+    if type(png) ~= "string"
+        or png:sub(1, 8) ~= "\137PNG\r\n\26\n" then
+        return false, "Invalid PNG response"
     end
 
-    return true, data
+    return true, png
 end
 
 -- GUI
@@ -187,7 +150,7 @@ end
 
 -- STATUS BAR
 
-local status = create("TextLabel", {
+create("TextLabel", {
     Position = UDim2.fromOffset(22, 12),
     Size = UDim2.new(1, -44, 0, 25),
     BackgroundTransparency = 1,
@@ -207,7 +170,7 @@ local homeScreen = create("Frame", {
     BackgroundTransparency = 1
 }, phone)
 
-local homeTitle = create("TextLabel", {
+create("TextLabel", {
     Position = UDim2.fromOffset(22, 15),
     Size = UDim2.new(1, -44, 0, 45),
     BackgroundTransparency = 1,
@@ -264,7 +227,7 @@ local browser = create("Frame", {
 
 round(browser, 20)
 
-local browserTitle = create("TextLabel", {
+create("TextLabel", {
     Position = UDim2.fromOffset(15, 12),
     Size = UDim2.new(1, -30, 0, 32),
     BackgroundTransparency = 1,
@@ -346,15 +309,69 @@ local pageText = create("TextLabel", {
     Font = Enum.Font.Gotham
 }, page)
 
+-- SCREENSHOT IMAGE
+
+local pageImage = create("ImageLabel", {
+    Name = "RenderedPage",
+    Position = UDim2.fromOffset(4, 4),
+    Size = UDim2.new(1, -8, 0, 400),
+    BackgroundTransparency = 1,
+    ScaleType = Enum.ScaleType.Fit,
+    Visible = false
+}, page)
+
+local function readPNGDimension(data, position)
+    local a, b, c, d = data:byte(position, position + 3)
+
+    if not a or not b or not c or not d then
+        return 0
+    end
+
+    return ((a * 256 + b) * 256 + c) * 256 + d
+end
+
+local function showMessage(message)
+    pageImage.Visible = false
+    pageText.Visible = true
+    pageText.Text = tostring(message)
+    page.CanvasPosition = Vector2.zero
+end
+
+local function showScreenshot(png)
+    local width = readPNGDimension(png, 17)
+    local height = readPNGDimension(png, 21)
+
+    if width <= 0 or height <= 0 then
+        return false, "Invalid screenshot dimensions"
+    end
+
+    local success, err = pcall(function()
+        writefile("SkidBrowserPage.png", png)
+
+        pageImage.Image = getcustomasset("SkidBrowserPage.png")
+
+        local displayWidth = math.max(100, page.AbsoluteSize.X - 32)
+        local displayHeight = math.floor(displayWidth * height / width)
+
+        pageImage.Size = UDim2.new(1, -8, 0, displayHeight)
+    end)
+
+    if not success then
+        return false, tostring(err)
+    end
+
+    pageText.Visible = false
+    pageImage.Visible = true
+    page.CanvasPosition = Vector2.zero
+
+    return true
+end
+
 -- NAVIGATION
 
 local loading = false
 local history = {}
 local historyIndex = 0
-
-local function showMessage(message)
-    pageText.Text = tostring(message)
-end
 
 local function navigate(input, saveHistory)
     if loading then return end
@@ -373,8 +390,12 @@ local function navigate(input, saveHistory)
     task.spawn(function()
         local success, data = sendRequest(url)
 
-        if success and type(data.html) == "string" then
-            showMessage(extractText(data.html))
+        if success then
+            local displayed, imageError = showScreenshot(data)
+
+            if not displayed then
+                showMessage("Screenshot error\n\n" .. tostring(imageError))
+            end
 
             if saveHistory then
                 for i = #history, historyIndex + 1, -1 do
@@ -435,5 +456,4 @@ round(homeButton, 10)
 
 homeButton.MouseButton1Click:Connect(showHome)
 
-print("[SkidBrowser] Started successfully")
-
+print("[SkidBrowser] Chromium screenshot version started")
